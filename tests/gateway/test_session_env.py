@@ -199,18 +199,22 @@ def test_set_session_env_includes_session_key():
         chat_name="Group",
         chat_type="group",
         thread_id="17585",
+        message_id="msg-789",
     )
     context = SessionContext(
         source=source,
         connected_platforms=[],
         home_channels={},
         session_key="tg:-1001:17585",
+        session_id="sess-123",
     )
 
     # Capture baseline value before setting (may be non-empty from another
     # test in the same pytest-xdist worker sharing the context).
     tokens = runner._set_session_env(context)
     assert get_session_env("HERMES_SESSION_KEY") == "tg:-1001:17585"
+    assert get_session_env("HERMES_SESSION_ID") == "sess-123"
+    assert get_session_env("HERMES_SESSION_MESSAGE_ID") == "msg-789"
     runner._clear_session_env(tokens)
     # After clearing, the session key must not retain the value we just set.
     # The exact post-clear value depends on context propagation from other
