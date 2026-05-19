@@ -42,6 +42,7 @@ from contextvars import copy_context
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, Optional, Any, List, Union
+from urllib.parse import urlencode
 
 # account_usage imports the OpenAI SDK chain (~230 ms). Only needed by
 # /usage; we still import it at module top in the gateway because test
@@ -84,6 +85,52 @@ def _telegramize_command_mentions(text: str, platform: Any) -> str:
         return f"/{sanitized}" if sanitized else match.group(0)
 
     return _TELEGRAM_COMMAND_MENTION_RE.sub(_replace, text)
+
+
+def _kanban_dashboard_task_url(task_id: str, board: Optional[str] = None) -> str:
+    """Return a dashboard link suitable for compact Kanban notifications."""
+    base = (
+        os.environ.get("HERMES_KANBAN_DASHBOARD_URL")
+        or os.environ.get("HERMES_DASHBOARD_URL")
+        or "http://127.0.0.1:9119"
+    ).strip().rstrip("/")
+    path = base if base.endswith("/kanban") else f"{base}/kanban"
+    return f"{path}?{urlencode({'task': task_id, 'board': board or 'default'})}"
+
+
+def _kanban_block_reason(payload: Optional[dict]) -> str:
+    if payload and payload.get("reason"):
+        return str(payload["reason"]).strip()
+    return ""
+
+
+def _is_review_required_reason(reason: str) -> bool:
+    return reason.strip().lower().startswith("review-required")
+
+
+def _format_kanban_blocked_notification(
+    *,
+    task_id: str,
+    title: str,
+    assignee: Optional[str],
+    reason: str,
+    board: Optional[str],
+) -> str:
+    tag = f"@{assignee} " if assignee else ""
+    title = (title or task_id).strip()[:120]
+    reason = (reason or "").strip()[:240]
+    if _is_review_required_reason(reason):
+        header = f"⏸ {tag}Kanban review requested"
+    else:
+        header = f"⏸ {tag}Kanban blocked"
+    lines = [
+        header,
+        f"• Task: {task_id} — {title}",
+    ]
+    if reason:
+        lines.append(f"• Reason: {reason}")
+    lines.append(f"• Link: {_kanban_dashboard_task_url(task_id, board)}")
+    return "\n".join(lines)
 
 
 # Only auto-continue interrupted gateway turns while the interruption is fresh.
@@ -4272,6 +4319,78 @@ class GatewayRunner:
             notifier_profile = self._active_profile_name()
             self._kanban_notifier_profile = notifier_profile
 
+        def _finn_review_home_target(active_platforms: set[str]) -> Optional[dict[str, str]]:
+            """Return Finn's Discord home target for board-only review requests."""
+            if notifier_profile != "finn" or "discord" not in active_platforms:
+                return None
+            cfg = getattr(self, "config", None)
+            if cfg is None:
+                return None
+            try:
+                home = cfg.get_home_channel(_Platform.DISCORD)
+            except Exception:
+                return None
+            if not home or not getattr(home, "chat_id", None):
+                return None
+            return {
+                "platform": "discord",
+                "chat_id": str(home.chat_id),
+                "thread_id": str(home.thread_id) if getattr(home, "thread_id", None) else "",
+                "notifier_profile": "finn",
+            }
+
+        def _ensure_finn_review_required_subs(conn, target: Optional[dict[str, str]]) -> None:
+            """Subscribe Finn home to blocked review-required tasks without an origin sub."""
+            if not target:
+                return
+            rows = conn.execute(
+                """
+                SELECT e.task_id, e.payload
+                  FROM task_events e
+                  JOIN tasks t ON t.id = e.task_id
+                 WHERE e.kind = 'blocked'
+                   AND t.status = 'blocked'
+                 ORDER BY e.id DESC
+                 LIMIT 200
+                """
+            ).fetchall()
+            seen: set[str] = set()
+            for row in rows:
+                task_id = str(row["task_id"])
+                if task_id in seen:
+                    continue
+                seen.add(task_id)
+                try:
+                    payload = json.loads(row["payload"]) if row["payload"] else None
+                except Exception:
+                    payload = None
+                reason = _kanban_block_reason(payload)
+                if not _is_review_required_reason(reason):
+                    continue
+
+                # If Finn already owns a Discord subscription for this task
+                # (the normal Adam-facing dispatch path), do not add an extra
+                # home-channel copy. The fallback is for board-only review
+                # blocks or subscriptions owned by a non-Finn notifier that
+                # the Finn gateway will skip.
+                existing_subs = _kb.list_notify_subs(conn, task_id)
+                has_finn_discord_sub = any(
+                    (sub.get("platform") or "").lower() == target["platform"]
+                    and (sub.get("notifier_profile") in (None, "", target["notifier_profile"]))
+                    for sub in existing_subs
+                )
+                if has_finn_discord_sub:
+                    continue
+
+                _kb.add_notify_sub(
+                    conn,
+                    task_id=task_id,
+                    platform=target["platform"],
+                    chat_id=target["chat_id"],
+                    thread_id=target.get("thread_id") or "",
+                    notifier_profile=target["notifier_profile"],
+                )
+
         # Initial delay so the gateway can finish wiring adapters.
         await asyncio.sleep(5)
 
@@ -4286,6 +4405,7 @@ class GatewayRunner:
                     if not active_platforms:
                         logger.debug("kanban notifier: no connected adapters; skipping tick")
                         return deliveries
+                    review_home_target = _finn_review_home_target(active_platforms)
 
                     # Enumerate every board on disk, but poll each resolved DB
                     # path once. Multiple slugs can point at the same DB when
@@ -4329,6 +4449,7 @@ class GatewayRunner:
                             # a legacy DB. `_add_column_if_missing` now
                             # tolerates that race, but we still skip the
                             # redundant call to avoid the wasted work.
+                            _ensure_finn_review_required_subs(conn, review_home_target)
                             subs = _kb.list_notify_subs(conn)
                             if not subs:
                                 logger.debug("kanban notifier: board %s has no subscriptions", slug)
@@ -4432,10 +4553,14 @@ class GatewayRunner:
                                 f" — {title}{handoff}"
                             )
                         elif kind == "blocked":
-                            reason = ""
-                            if ev.payload and ev.payload.get("reason"):
-                                reason = f": {str(ev.payload['reason'])[:160]}"
-                            msg = f"⏸ {tag}Kanban {sub['task_id']} blocked{reason}"
+                            reason = _kanban_block_reason(ev.payload)
+                            msg = _format_kanban_blocked_notification(
+                                task_id=sub["task_id"],
+                                title=title,
+                                assignee=who,
+                                reason=reason,
+                                board=board_slug,
+                            )
                         elif kind == "gave_up":
                             err = ""
                             if ev.payload and ev.payload.get("error"):

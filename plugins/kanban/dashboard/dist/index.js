@@ -191,6 +191,16 @@
     } catch (_e) { /* ignore quota / private mode */ }
   }
 
+  function readKanbanQueryParams() {
+    try {
+      const qs = new URLSearchParams(window.location.search || "");
+      return {
+        board: (qs.get("board") || "").trim(),
+        task: (qs.get("task") || "").trim(),
+      };
+    } catch (_e) { return { board: "", task: "" }; }
+  }
+
   function withBoard(url, board) {
     // Always append ?board=<slug> when we have one picked — including
     // "default". Omitting the param would fall through to the backend's
@@ -413,7 +423,12 @@
 
   function KanbanPage() {
     const { t } = useI18n();
-    const [board, setBoard] = useState(() => readSelectedBoard() || "default");
+    const query = readKanbanQueryParams();
+    const queryTaskId = query.task;
+    const [board, setBoard] = useState(() => {
+      if (query.board) writeSelectedBoard(query.board);
+      return query.board || readSelectedBoard() || "default";
+    });
     const [boardList, setBoardList] = useState([]);      // [{slug, name, counts, ...}]
     const [showNewBoard, setShowNewBoard] = useState(false);
 
@@ -437,7 +452,7 @@
     const [laneByProfile, setLaneByProfile] = useState(true);
     const [configApplied, setConfigApplied] = useState(false);
 
-    const [selectedTaskId, setSelectedTaskId] = useState(null);
+    const [selectedTaskId, setSelectedTaskId] = useState(() => queryTaskId || null);
     const [selectedIds, setSelectedIds] = useState(() => new Set());
     const [lastSelectedId, setLastSelectedId] = useState(null);
     const [failedIds, setFailedIds] = useState(() => new Set());

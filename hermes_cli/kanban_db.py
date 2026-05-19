@@ -3975,6 +3975,11 @@ def _default_spawn(
     # `hermes -p <assignee>` activates the profile, but the env var is
     # what the tool reads — set it explicitly here so comments are
     # attributed correctly regardless of how the child loads config.
+    # Disable TUI for the worker — HERMES_TUI=1 inherited from the parent
+    # causes the subprocess to fail with "no TTY" in headless environments
+    # (stdin is DEVNULL, no terminal attached). Workers run as background
+    # subprocesses; they must use the plain CLI, not the TUI.
+    env["HERMES_TUI"] = "0"
     env["HERMES_PROFILE"] = profile_arg
 
     cmd = [

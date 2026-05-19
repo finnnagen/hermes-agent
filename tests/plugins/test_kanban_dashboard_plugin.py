@@ -164,6 +164,19 @@ def test_dashboard_client_side_filtering_includes_tenant_filter():
     assert "[boardData, tenantFilter, assigneeFilter, search]" in js
 
 
+def test_dashboard_task_deeplink_query_opens_task_drawer():
+    """Kanban links like /kanban?task=t_x&board=default should open the task."""
+
+    repo_root = Path(__file__).resolve().parents[2]
+    bundle = repo_root / "plugins" / "kanban" / "dashboard" / "dist" / "index.js"
+    js = bundle.read_text()
+
+    assert "function readKanbanQueryParams()" in js
+    assert "const queryTaskId = query.task;" in js
+    assert "useState(() => queryTaskId || null)" in js
+    assert "if (query.board) writeSelectedBoard(query.board);" in js
+
+
 # ---------------------------------------------------------------------------
 # GET /tasks/:id returns body + comments + events + links
 # ---------------------------------------------------------------------------

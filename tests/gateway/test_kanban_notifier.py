@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from gateway.config import Platform
+from gateway.config import GatewayConfig, HomeChannel, Platform, PlatformConfig
 from gateway.run import GatewayRunner
 from hermes_cli import kanban_db as kb
 
@@ -44,6 +44,27 @@ def _make_runner(adapter):
     return runner
 
 
+def _make_finn_discord_runner(adapter):
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner._running = True
+    runner.adapters = {Platform.DISCORD: adapter}
+    runner._kanban_sub_fail_counts = {}
+    runner._kanban_notifier_profile = "finn"
+    runner.config = GatewayConfig(platforms={
+        Platform.DISCORD: PlatformConfig(
+            enabled=True,
+            token="test-token",
+            home_channel=HomeChannel(
+                platform=Platform.DISCORD,
+                chat_id="finn-home",
+                name="Finn Home",
+                thread_id="reviews",
+            ),
+        ),
+    })
+    return runner
+
+
 def _create_completed_subscription(summary="done once"):
     conn = kb.connect()
     try:
@@ -53,6 +74,100 @@ def _create_completed_subscription(summary="done once"):
         return tid
     finally:
         conn.close()
+
+
+def test_review_required_block_without_subscription_surfaces_to_finn_home(tmp_path, monkeypatch):
+    db_path = tmp_path / "review-required-home.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    monkeypatch.setenv("HERMES_DASHBOARD_URL", "https://dash.example.test")
+    kb.init_db()
+
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(
+            conn,
+            title="Review notifier formatting",
+            assignee="engineer",
+        )
+        kb.block_task(conn, tid, reason="review-required: changed gateway notifier")
+        assert kb.list_notify_subs(conn, tid) == []
+    finally:
+        conn.close()
+
+    adapter = RecordingAdapter()
+    runner = _make_finn_discord_runner(adapter)
+
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    assert len(adapter.sent) == 1
+    sent = adapter.sent[0]
+    assert sent["chat_id"] == "finn-home"
+    assert sent["metadata"] == {"thread_id": "reviews"}
+    text = sent["text"]
+    assert "review requested" in text.lower()
+    assert "@engineer" in text
+    assert "Review notifier formatting" in text
+    assert tid in text
+    assert "review-required: changed gateway notifier" in text
+    assert f"https://dash.example.test/kanban?task={tid}&board=default" in text
+
+    conn = kb.connect()
+    try:
+        subs = kb.list_notify_subs(conn, tid)
+    finally:
+        conn.close()
+    assert len(subs) == 1
+    assert subs[0]["platform"] == "discord"
+    assert subs[0]["chat_id"] == "finn-home"
+    assert subs[0]["thread_id"] == "reviews"
+    assert subs[0]["notifier_profile"] == "finn"
+
+
+def test_review_required_block_with_origin_sub_does_not_duplicate_to_home(tmp_path, monkeypatch):
+    db_path = tmp_path / "review-required-origin.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    monkeypatch.setenv("HERMES_DASHBOARD_URL", "https://dash.example.test")
+    kb.init_db()
+
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(
+            conn,
+            title="Review notifier origin thread",
+            assignee="engineer",
+        )
+        kb.add_notify_sub(
+            conn,
+            task_id=tid,
+            platform="discord",
+            chat_id="origin-channel",
+            thread_id="origin-thread",
+            notifier_profile="finn",
+        )
+        kb.block_task(conn, tid, reason="review-required: origin thread should be used")
+    finally:
+        conn.close()
+
+    adapter = RecordingAdapter()
+    runner = _make_finn_discord_runner(adapter)
+
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    assert len(adapter.sent) == 1
+    sent = adapter.sent[0]
+    assert sent["chat_id"] == "origin-channel"
+    assert sent["metadata"] == {"thread_id": "origin-thread"}
+    assert "review requested" in sent["text"].lower()
+    assert f"https://dash.example.test/kanban?task={tid}&board=default" in sent["text"]
+
+    conn = kb.connect()
+    try:
+        subs = kb.list_notify_subs(conn, tid)
+    finally:
+        conn.close()
+    assert len(subs) == 1
+    assert subs[0]["chat_id"] == "origin-channel"
+    assert subs[0]["thread_id"] == "origin-thread"
 
 
 def _unseen_terminal_events(tid):
